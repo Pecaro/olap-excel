@@ -1,6 +1,6 @@
 """Analyse OLAP d'un fichier Excel dans le navigateur, par glisser-déposer.
 
-Installation : pip install .        (ou : pip install flask pandas openpyxl xlsxwriter)
+Installation : pip install .        (ou : pip install flask polars numpy python-calamine xlsxwriter)
 Lancement    : olap-excel           (ou : python app_olap.py)
 """
 import argparse
@@ -10,28 +10,31 @@ import threading
 import uuid
 import webbrowser
 from collections import OrderedDict
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
+from itertools import compress
 
 import numpy as np
-import openpyxl
-import pandas as pd
+import polars as pl
+import xlsxwriter
 from flask import Flask, Response, jsonify, request, send_file
+from python_calamine import CalamineWorkbook
 
 VIDE = "(vide)"
 TOTAL = "Total"
 MAX_COLONNES = 200
 MAX_LIGNES = 1000   # lignes affichées dans la grille (l'export contient tout)
+MAX_CELLULES = 20_000_000
 MAX_DETAIL = 500
 MAX_VALEURS = 500   # valeurs listées dans un filtre (la recherche porte sur toutes)
 
 AGREGATIONS = {
-    "Somme": lambda g: g.sum(min_count=1),
-    "Moyenne": lambda g: g.mean(),
-    "Médiane": lambda g: g.median(),
-    "Minimum": lambda g: g.min(),
-    "Maximum": lambda g: g.max(),
-    "Nombre de valeurs": lambda g: g.count(),
-    "Nombre distinct": lambda g: g.nunique(),
+    "Somme": lambda c: pl.when(c.count() > 0).then(c.sum()),  # vide, et non 0, sans valeur
+    "Moyenne": lambda c: c.mean(),
+    "Médiane": lambda c: c.median(),
+    "Minimum": lambda c: c.min(),
+    "Maximum": lambda c: c.max(),
+    "Nombre de valeurs": lambda c: c.count(),
+    "Nombre distinct": lambda c: c.drop_nulls().n_unique(),
 }
 # Textes et erreurs Excel considérés comme une absence de valeur
 ABSENTS = {"", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND",
@@ -48,249 +51,272 @@ class Erreur(ValueError):
 
 # ---------------------------------------------------------------- moteur OLAP
 
-def en_dimension(s: pd.Series) -> pd.Series:
-    """Convertit une colonne en catégories ordonnées, libellées en texte."""
-    uniques = s.dropna().unique()
-    try:
-        uniques = sorted(uniques)
-    except TypeError:  # types mélangés dans la colonne
-        uniques = sorted(uniques, key=str)
+def libelle(v) -> str:
+    """Texte affiché pour une valeur dans les dimensions."""
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d" if v.time() == time.min else "%Y-%m-%d %H:%M:%S")
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip() or VIDE
 
-    def libelle(v):
-        if isinstance(v, pd.Timestamp):
-            return v.strftime("%Y-%m-%d" if v == v.normalize() else "%Y-%m-%d %H:%M:%S")
-        if isinstance(v, (float, np.floating)) and float(v).is_integer():
-            return str(int(v))
-        return str(v).strip() or VIDE
 
-    table = {v: libelle(v) for v in uniques}
-    textes = s.map(table).astype(object)
-    textes = textes.where(s.notna(), VIDE)
-    ordre = [t for t in dict.fromkeys(table.values()) if t != VIDE]
-    if (textes == VIDE).any():
-        ordre.append(VIDE)
-    return pd.Series(pd.Categorical(textes, categories=ordre, ordered=True), index=s.index)
+def normaliser(v):
+    """Ramène une cellule à : None, bool, float, datetime ou str."""
+    if isinstance(v, str):
+        return None if v in ABSENTS else v
+    if v is None or isinstance(v, (bool, datetime)):
+        return v
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, date):
+        return datetime.combine(v, time.min)
+    return str(v)  # heure ou durée seule
 
 
 def lire_classeur(contenu: bytes, feuille, entete: int):
-    """Lit une feuille cellule par cellule ; renvoie (feuilles, feuille lue, tableau).
+    """Lit une feuille cellule par cellule ; renvoie (feuilles, feuille lue, noms, colonnes).
 
-    pandas.read_excel n'est pas utilisé : il confond VRAI et 1 dans une même colonne.
+    pl.read_excel n'est pas utilisé : il impose un seul type par colonne, donc il
+    confondrait par exemple VRAI et 1.
     """
-    w = openpyxl.load_workbook(io.BytesIO(contenu), read_only=True, data_only=True)
-    try:
-        feuilles = [f.title for f in w.worksheets]
+    with CalamineWorkbook.from_filelike(io.BytesIO(contenu)) as classeur:
+        feuilles = classeur.sheet_names
         feuille = feuille or feuilles[0]
-        f = w[feuille]
-        f.reset_dimensions()  # certains logiciels enregistrent des dimensions fausses
-        lignes = [list(r) for r in f.iter_rows(min_row=entete, values_only=True)]
-    finally:
-        w.close()
-    largeur = max(map(len, lignes), default=0)
-    lignes = [[None if isinstance(v, str) and v in ABSENTS else v for v in r]
-              + [None] * (largeur - len(r)) for r in lignes]
-    entetes = lignes[0] if lignes else []
-    noms = [f"Colonne {i}" if v is None else str(v) for i, v in enumerate(entetes, 1)]
-    tableau = pd.DataFrame(lignes[1:], columns=range(largeur), dtype=object)
-    tableau.columns = noms
-    return feuilles, feuille, tableau
+        lignes = classeur.get_sheet_by_name(feuille).to_python(skip_empty_area=False)
+    lignes = lignes[entete - 1:]
+    if not lignes:
+        return feuilles, feuille, [], []
+    noms = [normaliser(v) for v in lignes[0]]
+    noms = [f"Colonne {i}" if v is None else libelle(v) for i, v in enumerate(noms, 1)]
+    return feuilles, feuille, noms, [list(map(normaliser, c)) for c in zip(*lignes[1:])]
 
 
-def typer(s: pd.Series) -> pd.Series:
-    """Donne son type à une colonne lue telle quelle, sans confondre VRAI et 1."""
-    if s.dtype != object:
-        return s
-    genres = {type(v) for v in s.dropna()}
-    if genres and all(issubclass(g, datetime) for g in genres):
-        return pd.to_datetime(s)
-    if genres and genres <= {int, float}:
-        return pd.to_numeric(s)
-    if bool in genres and len(genres) > 1:
-        # En Python, True == 1 : dans une colonne mixte, on passe par le texte
-        return s.map(lambda v: str(v) if isinstance(v, bool) else v)
-    return s
-
-
-def preparer(brut: pd.DataFrame):
-    """Nettoie les données ; renvoie (données, dimensions, dates, mesures probables)."""
-    df = brut.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
-    noms, vus = [], set()
-    for c in df.columns:
-        base = nom = str(c).strip()
+def nettoyer(noms, colonnes):
+    """Retire lignes et colonnes entièrement vides ; rend les noms uniques."""
+    garder = [any(v is not None for v in ligne) for ligne in zip(*colonnes)]
+    sortie = {}
+    for nom, colonne in zip(noms, colonnes):
+        if all(v is None for v in colonne):
+            continue
+        base = nom = nom.strip()
         i = 2
-        while nom in vus:
+        while nom in sortie:
             nom, i = f"{base} ({i})", i + 1
-        vus.add(nom)
-        noms.append(nom)
-    df.columns = noms
-    for c in df.columns:
-        df[c] = typer(df[c])
-
-    dims, dates, mesures = {}, [], []
-    for c in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df[c]):
-            dates.append(c)
-            d = df[c]
-            dims[f"{c} · année"] = en_dimension(d.dt.year)
-            dims[f"{c} · trimestre"] = en_dimension(
-                (d.dt.year.astype("Int64").astype("string") + "-T"
-                 + d.dt.quarter.astype("Int64").astype("string")).astype(object))
-            dims[f"{c} · mois"] = en_dimension(d.dt.strftime("%Y-%m").astype(object))
-        elif (pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
-              and not re.search(r"(?i)(^|[\W_])(id|code|num|n°|année|annee|year|mois|month)($|[\W_])", c)):
-            mesures.append(c)
-        dims[c] = en_dimension(df[c])
-    return df, pd.DataFrame(dims, index=df.index), dates, mesures
+        sortie[nom] = colonne if all(garder) else list(compress(colonne, garder))
+    return sortie
 
 
-def agreger(donnees, dims, axes, mesure, agregation):
-    """Agrège une mesure ; toujours depuis les lignes sources, jamais depuis des sous-totaux."""
-    f = AGREGATIONS[agregation]
-    if not axes:
-        return f(donnees[mesure].groupby(np.zeros(len(donnees), dtype=int))).iloc[0]
-    return f(donnees[mesure].groupby([dims[a] for a in axes], observed=True))
+class Champ:
+    """Un champ utilisable dans les zones : colonne du fichier ou niveau de date.
 
+    codes : position de chaque ligne dans `categories` (libellés ordonnés).
+    ids   : une valeur par contenu distinct, null si la cellule est vide.
+    """
 
-def cube(donnees, dims, lignes, colonnes, mesure, agregation, affichage="Valeurs"):
-    """Tableau croisé avec totaux exacts (utile pour moyenne, médiane, distinct)."""
-    general = agreger(donnees, dims, [], mesure, agregation)
-
-    def plat(cle):
-        return " | ".join(map(str, cle)) if isinstance(cle, tuple) else str(cle)
-
-    if lignes:
-        total_l = agreger(donnees, dims, lignes, mesure, agregation)
-    else:
-        total_l = pd.Series([general], index=pd.Index([mesure], name="Mesure"))
-
-    if colonnes:
-        total_c = agreger(donnees, dims, colonnes, mesure, agregation)
-        if len(total_c) > MAX_COLONNES:
-            raise Erreur(
-                f"{len(total_c)} colonnes à afficher (maximum {MAX_COLONNES}). "
-                "Filtrez ou placez cette dimension en lignes.")
-        if lignes:
-            croise = agreger(donnees, dims, lignes + colonnes, mesure, agregation)
-            corps = croise.unstack(list(range(len(lignes), len(lignes) + len(colonnes))))
-            corps = corps.reindex(index=total_l.index, columns=total_c.index)
+    def __init__(self, nom, valeurs: list, calcule=False):
+        genres = {type(v) for v in valeurs} - {type(None)}
+        self.nom, self.calcule = nom, calcule
+        self.date = genres == {datetime} and not calcule
+        self.numerique = genres == {float}
+        self.melange = valeurs if len(genres) > 1 else None
+        if len(genres) == 1:
+            type_pl = {float: pl.Float64, str: pl.String, bool: pl.Boolean,
+                       datetime: pl.Datetime("us")}[genres.pop()]
+            self.ids = pl.Series(valeurs, dtype=type_pl)
+            uniques = self.ids.drop_nulls().unique().sort()
+            valeurs_uniques = uniques.to_list()
         else:
-            corps = pd.DataFrame([total_c.to_numpy()], index=total_l.index, columns=total_c.index)
-        corps.columns = [plat(c) for c in corps.columns]
-        bas = dict(zip(corps.columns, total_c))
-    else:
-        corps, bas = pd.DataFrame(index=total_l.index), {}
+            # Types mélangés : en Python True == 1, donc le type fait partie de la clé
+            numeros = {}
+            self.ids = pl.Series([None if v is None else numeros.setdefault((type(v), v), len(numeros))
+                                  for v in valeurs], dtype=pl.UInt32)
+            valeurs_uniques = [v for _, v in numeros]
+            uniques = pl.Series(range(len(numeros)), dtype=pl.UInt32)
 
-    corps = corps.astype(float)
-    nom_total = TOTAL if colonnes else agregation
-    corps[nom_total] = total_l.astype(float)
-    bas[nom_total] = general
-    bas = pd.Series(bas, dtype=float).reindex(corps.columns)
+        libelles = [libelle(v) for v in valeurs_uniques]
+        ordre = libelles if uniques.dtype != pl.UInt32 else sorted(libelles)
+        self.categories = [t for t in dict.fromkeys(ordre) if t != VIDE]
+        position = {t: i for i, t in enumerate(self.categories)}
+        code_vide = position[VIDE] = len(self.categories)
+        correspondance = pl.DataFrame({
+            "id": uniques, "code": pl.Series([position[t] for t in libelles], dtype=pl.UInt32)})
+        self.codes = (pl.DataFrame({"id": self.ids}).with_row_index("n")
+                      .join(correspondance, on="id", how="left").sort("n")["code"]
+                      .fill_null(code_vide))
+        if (self.codes == code_vide).any():
+            self.categories.append(VIDE)
+        self.entier = self.numerique and bool((self.ids.drop_nulls() % 1 == 0).all())
+        self.mesure = self.numerique and not RESSEMBLE_A_UN_CODE.search(nom)
 
-    if affichage == "% du total général":
-        corps, bas = corps / general * 100, bas / general * 100
-    elif affichage == "% de la ligne":
-        corps, bas = corps.div(corps[nom_total], axis=0) * 100, bas / general * 100
-    elif affichage == "% de la colonne":
-        corps, bas = corps.div(bas, axis=1) * 100, bas / bas * 100
-    # Division par un total nul : cellule vide plutôt que l'infini
-    return (corps.replace([np.inf, -np.inf], np.nan),
-            bas.replace([np.inf, -np.inf], np.nan))
+    def extraire(self, lignes: list) -> list:
+        """Contenu d'origine des lignes demandées."""
+        if self.melange is not None:
+            return [self.melange[i] for i in lignes]
+        return self.ids.gather(lignes).to_list()
+
+    @property
+    def aggs(self):
+        return list(AGREGATIONS) if self.numerique else COMPTAGES
 
 
-def donnees_exemple() -> pd.DataFrame:
-    rng = np.random.default_rng(42)
-    n = 3000
-    pays = {"France": ["Paris", "Lyon", "Nice"], "Allemagne": ["Berlin", "Munich"],
-            "Espagne": ["Madrid", "Séville"]}
-    produits = {"Boissons": ["Café", "Thé", "Jus"], "Repas": ["Salade", "Plat chaud"],
-                "Desserts": ["Fruit", "Gâteau"]}
-    p = rng.choice(list(pays), n, p=[.5, .3, .2])
-    f = rng.choice(list(produits), n)
-    quantite = rng.integers(1, 50, n)
-    ca = np.round(quantite * rng.uniform(2, 12, n), 2)
-    return pd.DataFrame({
-        "Date": pd.Timestamp("2025-01-01") + pd.to_timedelta(rng.integers(0, 730, n), unit="D"),
-        "Pays": p, "Ville": [rng.choice(pays[x]) for x in p],
-        "Famille": f, "Produit": [rng.choice(produits[x]) for x in f],
-        "Quantité": quantite, "Chiffre d'affaires": ca,
-        "Coût": np.round(ca * rng.uniform(.5, 1.1, n), 2)})
+RESSEMBLE_A_UN_CODE = re.compile(
+    r"(?i)(^|[\W_])(id|code|num|n°|année|annee|year|mois|month)($|[\W_])")
+NIVEAUX = {
+    "année": lambda d: f"{d.year:04}",
+    "trimestre": lambda d: f"{d.year:04}-T{(d.month + 2) // 3}",
+    "mois": lambda d: f"{d.year:04}-{d.month:02}",
+}
 
 
 class Jeu:
     """Un tableau chargé en mémoire, prêt à être analysé."""
 
-    def __init__(self, brut):
-        self.donnees, self.dims, self.dates, mesures = preparer(brut)
-        if self.donnees.empty:
+    def __init__(self, noms, colonnes):
+        colonnes = nettoyer(noms, colonnes)
+        if not colonnes:
             raise Erreur("Cette feuille ne contient aucune donnée.")
-        self.champs = []
-        for d in self.dims.columns:
-            s = self.donnees[d] if d in self.donnees.columns else None
-            numerique = (s is not None and pd.api.types.is_numeric_dtype(s)
-                         and not pd.api.types.is_bool_dtype(s))
-            self.champs.append({"nom": d, "mesure": d in mesures, "date": d in self.dates,
-                                "aggs": list(AGREGATIONS) if numerique else COMPTAGES})
-        self.infos = {c["nom"]: c for c in self.champs}
-        # Les niveaux année/trimestre/mois peuvent aussi être comptés
-        self.calc = self.donnees.assign(**{
-            d: self.dims[d].astype(object).where(self.dims[d] != VIDE)
-            for d in self.dims.columns if d not in self.donnees.columns})
+        self.champs = {}
+        for nom, valeurs in colonnes.items():
+            champ = Champ(nom, valeurs)
+            if champ.date:
+                for niveau, f in NIVEAUX.items():
+                    calcul = [None if v is None else f(v) for v in valeurs]
+                    self.ajouter(Champ(f"{nom} · {niveau}", calcul, calcule=True))
+            self.ajouter(champ)
+        self.nb = len(valeurs)
+        # Pour chaque champ : « c: » son code de dimension, « v: » sa valeur
+        self.table = pl.DataFrame({
+            **{f"c:{n}": c.codes for n, c in self.champs.items()},
+            **{f"v:{n}": c.ids for n, c in self.champs.items()}})
+        self.sources = [c for c in self.champs.values() if not c.calcule]
+
+    def ajouter(self, champ):
+        nom, i = champ.nom, 2
+        while champ.nom in self.champs:
+            champ.nom, i = f"{nom} ({i})", i + 1
+        self.champs[champ.nom] = champ
 
     def plan_initial(self):
-        libres = [c["nom"] for c in self.champs
-                  if not c["mesure"] and not c["date"] and c["nom"] in self.donnees.columns]
-        lignes = next(([d] for d in libres if 2 <= self.dims[d].nunique() <= 50), libres[:1])
-        mesure = next((c["nom"] for c in self.champs if c["mesure"]), None)
+        champs = self.champs.values()
+        libres = [c for c in champs if not (c.mesure or c.date or c.calcule)]
+        lignes = next(([c.nom] for c in libres if 2 <= len(c.categories) <= 50),
+                      [c.nom for c in libres[:1]])
+        mesure = next((c.nom for c in champs if c.mesure), None)
         valeur = ({"champ": mesure, "agg": "Somme"} if mesure
-                  else {"champ": self.donnees.columns[0], "agg": "Nombre de valeurs"})
+                  else {"champ": self.sources[0].nom, "agg": "Nombre de valeurs"})
         return {"lignes": lignes, "colonnes": [], "valeurs": [valeur], "filtres": []}
 
-    def masque(self, filtres):
-        m = pd.Series(True, index=self.donnees.index)
+    def masque(self, filtres) -> pl.Series:
+        """Vrai pour chaque ligne source retenue par les filtres."""
+        garder = np.ones(self.nb, dtype=bool)
         for f in filtres:
-            champ = f["champ"]
-            if champ not in self.infos:
+            champ = self.champs.get(f["champ"])
+            if champ is None:
                 continue
-            dedans = self.dims[champ].isin(f.get("valeurs", []))
-            m &= ~dedans if f.get("sauf") else dedans
-            if champ in self.dates:
-                jours = self.donnees[champ].dt.tz_localize(None).dt.normalize()
-                if f.get("de"):
-                    m &= jours >= pd.Timestamp(f["de"])
-                if f.get("a"):
-                    m &= jours <= pd.Timestamp(f["a"])
-        return m
+            choix = set(f.get("valeurs", []))
+            admis = np.array([(t in choix) != bool(f.get("sauf")) for t in champ.categories])
+            garder &= admis[champ.codes.to_numpy()]
+            if champ.date:
+                jours = champ.ids.dt.date()
+                try:
+                    if f.get("de"):
+                        garder &= (jours >= date.fromisoformat(f["de"])).fill_null(False).to_numpy()
+                    if f.get("a"):
+                        garder &= (jours <= date.fromisoformat(f["a"])).fill_null(False).to_numpy()
+                except ValueError as e:
+                    raise Erreur("Date de filtre invalide.") from e
+        return pl.Series(garder)
 
 
 def valider(jeu, plan):
     """Ne garde que des champs et agrégations connus, sans doublon."""
-    lignes = [c for c in dict.fromkeys(plan.get("lignes", [])) if c in jeu.infos]
+    lignes = [c for c in dict.fromkeys(plan.get("lignes", [])) if c in jeu.champs]
     colonnes = [c for c in dict.fromkeys(plan.get("colonnes", []))
-                if c in jeu.infos and c not in lignes]
+                if c in jeu.champs and c not in lignes]
     valeurs = []
     for v in plan.get("valeurs", []):
         v = {"champ": v["champ"], "agg": v["agg"]}
-        if (v["champ"] in jeu.infos and v["agg"] in jeu.infos[v["champ"]]["aggs"]
+        if (v["champ"] in jeu.champs and v["agg"] in jeu.champs[v["champ"]].aggs
                 and v not in valeurs):
             valeurs.append(v)
     return lignes, colonnes, valeurs
 
 
-def chemins(index):
-    return [tuple(map(str, i)) if isinstance(i, tuple) else (str(i),) for i in index]
+def assembler(jeu, table, lignes, colonnes, valeurs, affichage):
+    """Tableau croisé : (chemins des lignes, chemins des colonnes, nombres, ligne de total).
+
+    Les totaux sont toujours recalculés depuis les lignes sources, jamais depuis des
+    sous-totaux : c'est indispensable pour la moyenne, la médiane et le nombre distinct.
+    """
+    axes_l, axes_c = [f"c:{c}" for c in lignes], [f"c:{c}" for c in colonnes]
+    mesures = [AGREGATIONS[v["agg"]](pl.col(f"v:{v['champ']}")).cast(pl.Float64).alias(f"m{i}")
+               for i, v in enumerate(valeurs)]
+    noms = [f"m{i}" for i in range(len(valeurs))]
+
+    def grouper(axes):
+        if not axes:
+            return table.lazy().select(mesures)
+        return table.lazy().group_by(axes).agg(mesures).sort(axes)
+
+    par_ligne, par_colonne, general, cases = pl.collect_all(
+        [grouper(axes_l), grouper(axes_c), grouper([]), grouper(axes_l + axes_c)])
+    nl, nc, nv = len(par_ligne), len(par_colonne) if colonnes else 0, len(valeurs)
+    if nl * (nc + 1) * nv > MAX_CELLULES:
+        raise Erreur("Croisement trop volumineux : ajoutez un filtre ou retirez un champ.")
+
+    m = np.full((nl, nc + 1, nv), np.nan)
+    m[:, nc] = total_l = par_ligne.select(noms).to_numpy()
+    general = general.to_numpy()[0]
+    bas = np.full((nc + 1, nv), np.nan)
+    bas[nc] = general
+    if colonnes:
+        bas[:nc] = par_colonne.select(noms).to_numpy()
+        rang_l = np.zeros(len(cases), dtype=int)
+        if lignes:
+            # Les cases sont triées par ligne : une nouvelle ligne commence à chaque changement
+            rang_l = cases.select(pl.struct(axes_l).rle_id())[:, 0].to_numpy()
+        rang_c = (cases.select(axes_c).with_row_index("n")
+                  .join(par_colonne.select(axes_c).with_row_index("r"), on=axes_c)
+                  .sort("n")["r"].to_numpy())
+        m[rang_l, rang_c] = cases.select(noms).to_numpy()
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if affichage == "% du total général":
+            m, bas = m / general * 100, bas / general * 100
+        elif affichage == "% de la ligne":
+            m, bas = m / total_l[:, None] * 100, bas / general * 100
+        elif affichage == "% de la colonne":
+            m, bas = m / bas * 100, bas / bas * 100
+    # Division par un total nul : cellule vide plutôt que l'infini
+    m[~np.isfinite(m)] = np.nan
+    bas[~np.isfinite(bas)] = np.nan
+
+    def chemins(groupes, champs):
+        textes = [[jeu.champs[c].categories[i] for i in groupes[f"c:{c}"]] for c in champs]
+        return list(zip(*textes))
+    return (chemins(par_ligne, lignes) if lignes else [(TOTAL,)], chemins(par_colonne, colonnes),
+            m.reshape(nl, -1), bas.reshape(-1))
 
 
-def assembler(donnees, dims, lignes, colonnes, valeurs, affichage):
-    """Tableau de nombres (lignes x feuilles d'en-tête) et ligne de total."""
-    corps, bas = [], []
-    for v in valeurs:
-        c, b = cube(donnees, dims, lignes, colonnes, v["champ"], v["agg"], affichage)
-        corps.append(c)
-        bas.append(b.to_numpy())
-    index = chemins(corps[0].index) if lignes else [(TOTAL,)]
-    # Les mesures d'une même colonne restent côte à côte
-    m = np.stack([c.to_numpy() for c in corps], axis=2).reshape(len(index), -1)
-    return index, m, np.stack(bas, axis=1).reshape(-1)
+def donnees_exemple():
+    """Ventes fictives : (noms, colonnes)."""
+    rng = np.random.default_rng(42)
+    n = 3000
+    pays = {"France": ["Paris", "Lyon", "Nice"], "Allemagne": ["Berlin", "Munich"],
+            "Espagne": ["Madrid", "Séville"]}
+    familles = {"Boissons": ["Café", "Thé", "Jus"], "Repas": ["Salade", "Plat chaud"],
+                "Desserts": ["Fruit", "Gâteau"]}
+    p = rng.choice(list(pays), n, p=[.5, .3, .2]).tolist()
+    f = rng.choice(list(familles), n).tolist()
+    quantite = rng.integers(1, 50, n)
+    ca = np.round(quantite * rng.uniform(2, 12, n), 2)
+    colonnes = {
+        "Date": [datetime(2025, 1, 1) + timedelta(days=j) for j in rng.integers(0, 730, n).tolist()],
+        "Pays": p, "Ville": [str(rng.choice(pays[x])) for x in p],
+        "Famille": f, "Produit": [str(rng.choice(familles[x])) for x in f],
+        "Quantité": quantite.astype(float).tolist(), "Chiffre d'affaires": ca.tolist(),
+        "Coût": np.round(ca * rng.uniform(.5, 1.1, n), 2).tolist()}
+    return list(colonnes), list(colonnes.values())
 
 
 def grille(jeu, demande, limite=MAX_LIGNES):
@@ -298,9 +324,10 @@ def grille(jeu, demande, limite=MAX_LIGNES):
     lignes, colonnes, valeurs = valider(jeu, demande["plan"])
     if not valeurs:
         raise Erreur("Glissez au moins un champ dans la zone Valeurs.")
-    masque = jeu.masque(demande["plan"].get("filtres", []))
-    donnees, dims = jeu.calc[masque], jeu.dims[masque]
-    if donnees.empty:
+    # Seules les colonnes utiles à l'analyse sont filtrées puis agrégées
+    utiles = {f"c:{c}": None for c in lignes + colonnes} | {f"v:{v['champ']}": None for v in valeurs}
+    table = jeu.table.select(list(utiles)).filter(jeu.masque(demande["plan"].get("filtres", [])))
+    if table.is_empty():
         raise Erreur("Aucune ligne ne correspond aux filtres.")
     pct_possible = all(v["agg"] in ADDITIVES for v in valeurs)
     affichage = demande.get("affichage")
@@ -309,19 +336,21 @@ def grille(jeu, demande, limite=MAX_LIGNES):
 
     n, m, nv = len(lignes), len(colonnes), len(valeurs)
     noms = [f"{v['agg']} · {v['champ']}" for v in valeurs]
-    index, corps, bas = assembler(donnees, dims, lignes, colonnes, valeurs, affichage)
+    if colonnes:
+        nb = table.select(pl.struct([f"c:{c}" for c in colonnes]).n_unique()).item()
+        if nb > MAX_COLONNES:
+            raise Erreur(f"{nb} colonnes à afficher (maximum {MAX_COLONNES}). "
+                         "Filtrez ou placez cette dimension en lignes.")
+    index, groupes, corps, bas = assembler(jeu, table, lignes, colonnes, valeurs, affichage)
 
     # --- Colonnes : une « feuille » par colonne de nombres
-    groupes = []
-    if m:
-        groupes = chemins(donnees.groupby([dims[c] for c in colonnes], observed=True).size().index)
-        groupes = [("v",) + g for g in groupes]
+    groupes = [("v",) + g for g in groupes]
     groupes.append(("t", TOTAL) if m else ("t",))
     feuilles = []
     for g in groupes:
         for v, nom in zip(valeurs, noms):
             entier = v["agg"] in COMPTAGES or (
-                v["agg"] == "Somme" and pd.api.types.is_integer_dtype(jeu.calc[v["champ"]]))
+                v["agg"] == "Somme" and jeu.champs[v["champ"]].entier)
             feuilles.append({
                 "cle": list(g) + [nom], "chemin": list(g[1:]) if g[0] == "v" else [],
                 "total": bool(m) and g[0] == "t", "mesure": nom,
@@ -356,7 +385,7 @@ def grille(jeu, demande, limite=MAX_LIGNES):
     niveaux_l = {}  # préfixe -> valeurs, recalculées depuis les lignes sources
     if n > 1 and (sous_totaux or replis or col_tri is not None):
         for k in range(1, n):
-            idx, c, _ = assembler(donnees, dims, lignes[:k], colonnes, valeurs, affichage)
+            idx, _, c, _ = assembler(jeu, table, lignes[:k], colonnes, valeurs, affichage)
             niveaux_l.update(zip(idx, c))
     ordre = list(range(len(index)))
     if col_tri is not None and n:
@@ -371,7 +400,8 @@ def grille(jeu, demande, limite=MAX_LIGNES):
             for k in range(1, n + 1):
                 x = (corps[i] if k == n else niveaux_l[index[i][:k]])[col_tri]
                 vide = bool(np.isnan(x))
-                cle.append((vide, 0 if vide else signe * x, rang[index[i][:k]]))
+                # 12 chiffres significatifs : les erreurs d'arrondi ne départagent pas des ex æquo
+                cle.append((vide, 0 if vide else signe * float(f"{x:.12g}"), rang[index[i][:k]]))
             return cle
         ordre.sort(key=cle_tri)
 
@@ -418,29 +448,29 @@ def grille(jeu, demande, limite=MAX_LIGNES):
         "feuilles": feuilles, "rangees": rangees,
         "total": [None if np.isnan(x) else float(x) for x in bas] if n else None,
         "affichage": affichage, "pctPossible": pct_possible, "nbRangees": nb,
-        "nbSources": len(donnees), "nbTotal": len(jeu.donnees),
+        "nbSources": len(table), "nbTotal": jeu.nb,
         "temporel": n == 1 and lignes[0].endswith(("· année", "· trimestre", "· mois"))}
 
 
 def detail(jeu, demande):
-    """Lignes sources derrière une cellule ou un en-tête."""
+    """Numéros des lignes sources derrière une cellule ou un en-tête."""
     lignes, colonnes, _ = valider(jeu, demande["plan"])
     masque = jeu.masque(demande["plan"].get("filtres", []))
     for champ, val in [*zip(lignes, demande.get("cheminL", [])),
                        *zip(colonnes, demande.get("cheminC", []))]:
-        masque &= jeu.dims[champ] == val
-    return jeu.donnees[masque]
+        champ = jeu.champs[champ]
+        if val not in champ.categories:
+            return []
+        masque &= champ.codes == champ.categories.index(val)
+    return masque.arg_true().to_list()
 
 
 def exporter(jeu, demande):
     """Classeur Excel : grille imbriquée (cellules fusionnées), sources et contexte."""
     g = grille(jeu, demande, limite=None)
-    sources = detail(jeu, {"plan": demande["plan"]})
+    retenues = detail(jeu, {"plan": demande["plan"]})
     sortie = io.BytesIO()
-    with pd.ExcelWriter(sortie, engine="xlsxwriter", engine_kwargs={
-            "options": {"strings_to_formulas": False, "strings_to_urls": False,
-                        "remove_timezone": True}}) as w:
-        cl = w.book
+    with xlsxwriter.Workbook(sortie, {"strings_to_formulas": False, "strings_to_urls": False}) as cl:
         f = cl.add_worksheet("Tableau croisé")
         entete = cl.add_format({"bold": True, "border": 1, "bg_color": "#E8EEF7",
                                 "align": "center", "valign": "vcenter"})
@@ -485,7 +515,20 @@ def exporter(jeu, demande):
         f.set_column(0, n + len(g["feuilles"]) - 1, 18)
         f.freeze_panes(h, n)
 
-        sources.to_excel(w, sheet_name="Lignes sources", index=False)
+        gras = cl.add_format({"bold": True})
+        jour = cl.add_format({"num_format": "dd/mm/yyyy"})
+        instant = cl.add_format({"num_format": "dd/mm/yyyy hh:mm:ss"})
+        f = cl.add_worksheet("Lignes sources")
+        for c, champ in enumerate(jeu.sources):
+            f.write_string(0, c, champ.nom, gras)
+            for r, v in enumerate(champ.extraire(retenues), 1):
+                if isinstance(v, datetime):
+                    f.write_datetime(r, c, v, jour if v.time() == time.min else instant)
+                elif v is not None:
+                    f.write(r, c, v)
+        f.set_column(0, len(jeu.sources) - 1, 16)
+        f.freeze_panes(1, 0)
+
         contexte = [("Valeurs", ", ".join(g["valeurs"])), ("Affichage", g["affichage"])]
         for x in demande["plan"].get("filtres", []):
             texte = ("tout sauf : " if x.get("sauf") else "") + ", ".join(x.get("valeurs", []))
@@ -494,8 +537,12 @@ def exporter(jeu, demande):
             if x.get("de") or x.get("a"):
                 texte += f" ; du {x.get('de') or '…'} au {x.get('a') or '…'}"
             contexte.append((f"Filtre : {x['champ']}", texte[:32000]))
-        pd.DataFrame(contexte, columns=["Élément", "Valeur"]).to_excel(
-            w, sheet_name="Contexte", index=False)
+        f = cl.add_worksheet("Contexte")
+        for r, (element, valeur) in enumerate([("Élément", "Valeur"), *contexte]):
+            f.write_string(r, 0, element, None if r else gras)
+            f.write_string(r, 1, valeur, None if r else gras)
+        f.set_column(0, 0, 28)
+        f.set_column(1, 1, 60)
     sortie.seek(0)
     return sortie
 
@@ -553,20 +600,22 @@ def api_charger():
         cle = uuid.uuid4().hex
         garder(fichiers, cle, request.files["contenu"].read())
     if cle is None:
-        brut, feuilles, feuille = donnees_exemple(), [], None
+        feuilles, feuille, noms, colonnes = [], None, *donnees_exemple()
     else:
         if cle not in fichiers:
             raise Erreur("Ce fichier n'est plus en mémoire : rechargez-le.")
         try:
             entete = max(int(request.form.get("entete") or 1), 1)
-            feuilles, feuille, brut = lire_classeur(
+            feuilles, feuille, noms, colonnes = lire_classeur(
                 fichiers[cle], request.form.get("feuille"), entete)
         except Exception as e:
             raise Erreur(f"Lecture impossible : {e}") from e
-    jeu, ident = Jeu(brut), uuid.uuid4().hex
+    jeu, ident = Jeu(noms, colonnes), uuid.uuid4().hex
     garder(jeux, ident, jeu)
+    champs = [{"nom": c.nom, "mesure": c.mesure, "date": c.date, "aggs": c.aggs}
+              for c in jeu.champs.values()]
     return jsonify(jeu=ident, fichier=cle, feuilles=feuilles, feuille=feuille,
-                   champs=jeu.champs, plan=jeu.plan_initial())
+                   champs=champs, plan=jeu.plan_initial())
 
 
 @app.post("/api/grille")
@@ -579,9 +628,9 @@ def api_grille():
 def api_valeurs():
     demande = request.get_json()
     jeu = jeu_demande(demande)
-    if demande["champ"] not in jeu.infos:
+    if demande["champ"] not in jeu.champs:
         raise Erreur("Champ inconnu.")
-    toutes = list(jeu.dims[demande["champ"]].cat.categories)
+    toutes = jeu.champs[demande["champ"]].categories
     q = demande.get("q", "").lower()
     trouvees = [v for v in toutes if q in v.lower()]
     return jsonify(valeurs=trouvees[:MAX_VALEURS], nb=len(trouvees))
@@ -590,12 +639,16 @@ def api_valeurs():
 @app.post("/api/detail")
 def api_detail():
     demande = request.get_json()
-    d = detail(jeu_demande(demande), demande)
-    vue = d.head(MAX_DETAIL)
-    lignes = [["" if pd.isna(v) else v.strftime("%d/%m/%Y") if isinstance(v, pd.Timestamp)
-               and v == v.normalize() else str(v) for v in r]
-              for r in vue.astype(object).itertuples(index=False, name=None)]
-    return jsonify(colonnes=list(d.columns), lignes=lignes, nb=len(d))
+    jeu = jeu_demande(demande)
+    retenues = detail(jeu, demande)
+
+    def texte(v):
+        if isinstance(v, datetime) and v.time() == time.min:
+            return v.strftime("%d/%m/%Y")
+        return "" if v is None else v if isinstance(v, str) else libelle(v)
+    colonnes = [map(texte, c.extraire(retenues[:MAX_DETAIL])) for c in jeu.sources]
+    return jsonify(colonnes=[c.nom for c in jeu.sources], lignes=list(zip(*colonnes)),
+                   nb=len(retenues))
 
 
 @app.post("/api/export")

@@ -10,6 +10,7 @@ It runs entirely on your own computer: no data leaves your machine. The interfac
 
 ## Features
 
+- **Any columns you like**: there is no fixed template, fields are created from the headers of your own file
 - **Drag and drop** fields between Rows, Columns, Values and Filters, or straight from the table headers
 - **Nested headers** on rows and columns: each label is shown once, in a merged cell
 - **Subtotals**, and groups you can collapse and expand
@@ -42,8 +43,28 @@ Your browser opens on http://127.0.0.1:8050. Without a file, the app starts on 3
 | `--port 8051` | Use another port |
 | `--sans-navigateur` | Do not open the browser |
 
-Your file should be an `.xlsx` or `.xlsm` with one header row and one record per row. If the
-headers are not on the first row, set "Ligne des en-têtes" in the app.
+## Your data
+
+Use any `.xlsx` or `.xlsm` file with one header row and one record per row. Column names, number
+and order are up to you: each header becomes a field you can drag, and its type is detected
+from its content.
+
+| Column content | Becomes |
+|---|---|
+| Text, true/false or mixed values | A dimension |
+| Numbers | A measure, unless the name looks like a code (`id`, `code`, `year`, `month`...) |
+| Dates | A dimension, plus year, quarter and month levels |
+
+For example, both of these files work without any configuration:
+
+```text
+Date | Country | Product | Quantity | Revenue
+Employee | Department | Contract | Start date | Salary
+```
+
+Detection is only a starting point: a measure can be dropped on rows or columns, and a dimension
+can be counted in Values. Empty columns are ignored, and duplicate names get a number, such as
+`Amount (2)`. If the headers are not on the first row, set "Ligne des en-têtes" in the app.
 
 ## Limits
 
@@ -62,7 +83,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-Everything is in `app_olap.py`: the OLAP engine (pandas), the local server (Flask) and the web
+Everything is in `app_olap.py`: the OLAP engine (Polars), the local server (Flask) and the web
 page (plain HTML and JavaScript, no external libraries).
 
 ## License

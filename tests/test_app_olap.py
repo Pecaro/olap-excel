@@ -1,24 +1,27 @@
 import io
+import statistics
 from datetime import datetime
 
 import numpy as np
 import openpyxl
-import pandas as pd
 import pytest
 
 import app_olap as o
 
-FONCTIONS = {"Somme": "sum", "Moyenne": "mean", "Médiane": "median", "Nombre distinct": "nunique"}
+# Calculs de référence en Python pur, indépendants de Polars
+FONCTIONS = {"Somme": sum, "Moyenne": statistics.fmean, "Médiane": statistics.median,
+             "Nombre distinct": lambda v: len(set(v))}
 
 
 @pytest.fixture(scope="module")
 def ventes():
-    return o.donnees_exemple()
+    noms, colonnes = o.donnees_exemple()
+    return [dict(zip(noms, r)) for r in zip(*colonnes)]
 
 
 @pytest.fixture(scope="module")
-def jeu(ventes):
-    return o.Jeu(ventes)
+def jeu():
+    return o.Jeu(*o.donnees_exemple())
 
 
 @pytest.fixture
@@ -54,18 +57,18 @@ CAS = [
 @pytest.mark.parametrize("q", CAS)
 def test_chaque_nombre_vient_des_lignes_sources(ventes, jeu, q):
     g = o.grille(jeu, q)
-    source = ventes[jeu.masque(q["plan"]["filtres"])]
+    source = [v for v, garde in zip(ventes, jeu.masque(q["plan"]["filtres"])) if garde]
     rangees = g["rangees"] + ([{"chemin": [], "v": g["total"]}] if g["total"] else [])
     for r in rangees:
         for f, valeur in zip(g["feuilles"], r["v"]):
             s = source
             for champ, x in [*zip(g["lignes"], r["chemin"]), *zip(g["colonnes"], f["chemin"])]:
-                s = s[s[champ] == x]
-            if s.empty:
+                s = [v for v in s if v[champ] == x]
+            if not s:
                 assert valeur is None
             else:
                 fonction = FONCTIONS[f["mesure"].split(" · ")[0]]
-                assert np.isclose(valeur, getattr(s["Coût"], fonction)())
+                assert np.isclose(valeur, fonction([v["Coût"] for v in s]))
 
 
 @pytest.mark.parametrize("q", CAS)

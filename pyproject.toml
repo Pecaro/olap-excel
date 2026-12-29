@@ -4,18 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "olap-excel"
-version = "1.0.0"
+version = "1.1.0"
 description = "Drag-and-drop OLAP analysis of Excel files in your browser"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "pecaro" }]
-keywords = ["olap", "pivot-table", "excel", "flask", "pandas"]
-dependencies = ["flask>=3.0", "pandas>=2.1", "openpyxl>=3.1", "xlsxwriter>=3.1"]
+keywords = ["olap", "pivot-table", "excel", "flask", "polars"]
+dependencies = ["flask>=3.0", "polars>=1.20", "numpy>=1.26",
+                "python-calamine>=0.3", "xlsxwriter>=3.1"]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "openpyxl>=3.1"]
 
 [project.scripts]
 olap-excel = "app_olap:main"
